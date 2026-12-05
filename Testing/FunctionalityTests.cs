@@ -389,31 +389,47 @@ namespace ConsoleGraphicsEngine.Testing {
 			byte[] bmpBytes = File.ReadAllBytes(bmpPath);
 			Assert(bmpBytes.Length > 54 && bmpBytes[0] == (byte)'B' && bmpBytes[1] == (byte)'M', "Invalid BMP header.");
 
-			// Verify 4x8 cell layout: col 3 & row 7 blank buffer, standard glyph 'H' empty on row 5, descenders 'j','y','p','q' use row 5
-			var fontCanvas = new Canvas(6, 2);
+			// Verify font4x8.png ingestion & anti-aliased alpha blending (white=100% fg, black=0% bg, gray=blended)
+			Assert(FrameExporter.HasLoadedFontAtlas, "Expected EngineCore/Rendering/font4x8.png to be loaded.");
+			char aaChar = '\0';
+			int aaGx = -1, aaGy = -1, aaOpacity = 0;
+			bool hasFullWhite = false, hasFullBlack = false;
+			for (int ch = 33; ch <= 126; ch++) {
+				for (int gy = 0; gy < 8; gy++) {
+					for (int gx = 0; gx < 4; gx++) {
+						int op = FrameExporter.GetFontGlyphOpacity((char)ch, gx, gy);
+						if (op == 255) hasFullWhite = true;
+						else if (op == 0) hasFullBlack = true;
+						else if (op > 0 && op < 255 && aaChar == '\0') { aaChar = (char)ch; aaGx = gx; aaGy = gy; aaOpacity = op; }
+					}
+				}
+			}
+			Assert(hasFullWhite && hasFullBlack && aaChar != '\0',
+				$"font4x8.png must contain white (255), black (0), and anti-aliased partial opacity pixels (found aaChar='{aaChar}', op={aaOpacity}).");
+
+			var fontCanvas = new Canvas(4, 2);
 			var bgCol = new Rgb(10, 20, 30);
 			var fgCol = new Rgb(250, 240, 230);
 			fontCanvas.Clear(bgCol);
-			fontCanvas.DrawOverlayText(new ScreenRect(0, 0, 6, 1), "Hjypq", fgCol, TextAlign.Left, null, 0f, TextWrapMode.None);
+			fontCanvas.DrawOverlayText(new ScreenRect(0, 0, 4, 1), new string(new[] { aaChar, 'H' }), fgCol, TextAlign.Left, null, 0f, TextWrapMode.None);
 			string fontBmpPath = FrameExporter.SaveBmp(fontCanvas, "local/test_font.bmp", pixelScale: 4);
 			byte[] fb = File.ReadAllBytes(fontBmpPath);
-			int outW = 6 * 4, outH = 2 * 4, stride = (outW * 3 + 3) & ~3;
+			int outW = 4 * 4, outH = 2 * 4, stride = (outW * 3 + 3) & ~3;
 			Rgb ReadBmpPixel(int x, int y) {
 				int off = 54 + (outH - 1 - y) * stride + x * 3;
 				return new Rgb(fb[off + 2], fb[off + 1], fb[off]);
 			}
-			for (int cell = 0; cell < 5; cell++) {
-				for (int y = 0; y < 8; y++) Assert(ReadBmpPixel(cell * 4 + 3, y) == bgCol, $"Cell {cell} col 3 must be empty buffer.");
-				for (int x = 0; x < 4; x++) Assert(ReadBmpPixel(cell * 4 + x, 7) == bgCol, $"Cell {cell} row 7 must be empty buffer.");
+			// Verify every pixel of aaChar matches exact Rgb.Lerp(bgCol, fgCol, opacity / 255f)
+			for (int gy = 0; gy < 8; gy++) {
+				for (int gx = 0; gx < 4; gx++) {
+					int op = FrameExporter.GetFontGlyphOpacity(aaChar, gx, gy);
+					Rgb expected = op == 0 ? bgCol : (op == 255 ? fgCol : Rgb.Lerp(bgCol, fgCol, op / 255f));
+					Rgb actual = ReadBmpPixel(gx, gy);
+					Assert(actual == expected, $"Glyph '{aaChar}' at ({gx},{gy}) opacity={op}: expected ({expected.R},{expected.G},{expected.B}), got ({actual.R},{actual.G},{actual.B}).");
+				}
 			}
-			// Cell 0 ('H'): row 4 lit on cols 0 & 2, row 5 completely empty (not copied from row 4)
-			Assert(ReadBmpPixel(0, 4) == fgCol && ReadBmpPixel(2, 4) == fgCol, "'H' row 4 should be lit.");
-			Assert(ReadBmpPixel(0, 5) == bgCol && ReadBmpPixel(1, 5) == bgCol && ReadBmpPixel(2, 5) == bgCol, "'H' row 5 must be empty.");
-			// Cells 1..4 ('j','y','p','q'): must have at least one lit descender pixel on row 5
-			for (int cell = 1; cell <= 4; cell++) {
-				bool hasDescent = ReadBmpPixel(cell * 4 + 0, 5) == fgCol || ReadBmpPixel(cell * 4 + 1, 5) == fgCol || ReadBmpPixel(cell * 4 + 2, 5) == fgCol;
-				Assert(hasDescent, $"Descender glyph at cell {cell} must light row 5.");
-			}
+			Rgb blendedPixel = ReadBmpPixel(aaGx, aaGy);
+			Assert(blendedPixel != bgCol && blendedPixel != fgCol, "Anti-aliased pixel must blend between bg and fg.");
 
 			var gif = new GifRecorder(pixelScale: 4);
 			gif.CaptureFrame(app.Canvas);

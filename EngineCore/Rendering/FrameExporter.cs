@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using ConsoleGraphicsEngine.MathCore;
 
@@ -114,8 +115,181 @@ namespace ConsoleGraphicsEngine.Rendering {
 			return Path.GetFullPath(filePath);
 		}
 
-		// Composites Canvas pixels + 3x7 bitmap font inside each 4x8 logical cell (col 3 & row 7 always blank buffer)
-		static Rgb[] CompositeCanvasWithText(Canvas canvas, int scale, out int outW, out int outH) {
+		// 256 ASCII glyphs x 4x8 opacity bytes (0=black/background, 255=white/foreground), ingested from font4x8.png
+		public const int FontGlyphWidth = 4;
+		public const int FontGlyphHeight = 8;
+		public const int FontAtlasCols = 32;
+		public const int FontAtlasRows = 8;
+		static byte[]? _fontAtlasOpacity;
+		static bool _fontAtlasAttempted;
+
+		public static bool HasLoadedFontAtlas => EnsureFontAtlasLoaded() != null;
+
+		/// <summary>
+		/// Ingests a 4x8-per-glyph, 32x8-grid (128x64) PNG font atlas into the 256-glyph anti-aliased opacity table.
+		/// White = 255 (100% foreground), Black = 0 (0% foreground / 100% background).
+		/// </summary>
+		public static bool LoadFontAtlas(string pngPath) {
+			if (!File.Exists(pngPath)) return false;
+			return LoadFontAtlas(File.ReadAllBytes(pngPath));
+		}
+
+		/// <summary>Ingests a 128x64 PNG font atlas from raw bytes (pure C# PNG decoder; zero external deps).</summary>
+		public static bool LoadFontAtlas(byte[] pngBytes) {
+			if (!TryDecodePng8Bit(pngBytes, out int width, out int height, out byte[] rgba)) return false;
+			int expectedW = FontAtlasCols * FontGlyphWidth;
+			int expectedH = FontAtlasRows * FontGlyphHeight;
+			if (width < expectedW || height < expectedH) return false;
+
+			var atlas = new byte[256 * FontGlyphWidth * FontGlyphHeight];
+			for (int glyph = 0; glyph < 256; glyph++) {
+				int col = glyph % FontAtlasCols;
+				int row = glyph / FontAtlasCols;
+				int srcX0 = col * FontGlyphWidth;
+				int srcY0 = row * FontGlyphHeight;
+				int dstBase = glyph * (FontGlyphWidth * FontGlyphHeight);
+
+				for (int gy = 0; gy < FontGlyphHeight; gy++) {
+					for (int gx = 0; gx < FontGlyphWidth; gx++) {
+						int pOff = ((srcY0 + gy) * width + (srcX0 + gx)) * 4;
+						float luma = 0.2126f * rgba[pOff] + 0.7152f * rgba[pOff + 1] + 0.0722f * rgba[pOff + 2];
+						float alpha = rgba[pOff + 3] / 255f;
+						atlas[dstBase + gy * FontGlyphWidth + gx] = (byte)Math.Clamp((int)MathF.Round(luma * alpha), 0, 255);
+					}
+				}
+			}
+			_fontAtlasOpacity = atlas;
+			_fontAtlasAttempted = true;
+			return true;
+		}
+
+		/// <summary>Returns the 0..255 opacity at (<paramref name="gx"/>, <paramref name="gy"/>) in the 4x8 glyph cell, or -1 if atlas unavailable.</summary>
+		public static int GetFontGlyphOpacity(char ch, int gx, int gy) {
+			byte[]? atlas = EnsureFontAtlasLoaded();
+			if (atlas == null || ch >= 256 || gx < 0 || gx >= FontGlyphWidth || gy < 0 || gy >= FontGlyphHeight) return -1;
+			return atlas[ch * (FontGlyphWidth * FontGlyphHeight) + gy * FontGlyphWidth + gx];
+		}
+
+		static byte[]? EnsureFontAtlasLoaded() {
+			if (_fontAtlasAttempted) return _fontAtlasOpacity;
+			_fontAtlasAttempted = true;
+
+			string rel = Path.Combine("EngineCore", "Rendering", "font4x8.png");
+			string?[] roots = { Directory.GetCurrentDirectory(), AppContext.BaseDirectory };
+			for (int i = 0; i < roots.Length; i++) {
+				string? dir = roots[i];
+				for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(dir); depth++) {
+					string candidate = Path.Combine(dir, rel);
+					if (File.Exists(candidate) && LoadFontAtlas(candidate)) return _fontAtlasOpacity;
+					dir = Directory.GetParent(dir)?.FullName;
+				}
+			}
+			return _fontAtlasOpacity;
+		}
+
+		// Minimal 8-bit non-interlaced PNG decoder (color types 0=G, 2=RGB, 4=GA, 6=RGBA; all 5 scanline filters)
+		static bool TryDecodePng8Bit(byte[] data, out int width, out int height, out byte[] rgba) {
+			width = 0; height = 0; rgba = Array.Empty<byte>();
+			if (data.Length < 33 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47) return false;
+
+			int bitDepth = 0, colorType = 0, interlace = 0;
+			using var idat = new MemoryStream();
+
+			int pos = 8;
+			while (pos + 12 <= data.Length) {
+				int len = ReadBigEndianInt32(data, pos);
+				uint type = (uint)ReadBigEndianInt32(data, pos + 4);
+				pos += 8;
+				if (len < 0 || pos + len + 4 > data.Length) return false;
+
+				if (type == 0x49484452U && len >= 13) { // IHDR
+					width = ReadBigEndianInt32(data, pos);
+					height = ReadBigEndianInt32(data, pos + 4);
+					bitDepth = data[pos + 8];
+					colorType = data[pos + 9];
+					interlace = data[pos + 12];
+				} else if (type == 0x49444154U) { // IDAT
+					idat.Write(data, pos, len);
+				} else if (type == 0x49454E44U) { // IEND
+					break;
+				}
+				pos += len + 4; // skip payload + CRC
+			}
+
+			if (width <= 0 || height <= 0 || bitDepth != 8 || interlace != 0) return false;
+			int bpp = colorType switch { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 };
+			if (bpp == 0 || idat.Length < 6) return false;
+
+			// Strip 2-byte zlib header (CMF, FLG) before raw DeflateStream (netstandard2.1 compatible)
+			byte[] zlibBuf = idat.ToArray();
+			int stride = width * bpp;
+			byte[] raw = new byte[height * (stride + 1)];
+			using (var ms = new MemoryStream(zlibBuf, 2, zlibBuf.Length - 2))
+			using (var ds = new DeflateStream(ms, CompressionMode.Decompress)) {
+				int totalRead = 0;
+				while (totalRead < raw.Length) {
+					int n = ds.Read(raw, totalRead, raw.Length - totalRead);
+					if (n <= 0) break;
+					totalRead += n;
+				}
+				if (totalRead < raw.Length) return false;
+			}
+
+			byte[] recon = new byte[height * stride];
+			for (int y = 0; y < height; y++) {
+				byte filter = raw[y * (stride + 1)];
+				int srcRow = y * (stride + 1) + 1;
+				int dstRow = y * stride;
+				int prevRow = (y - 1) * stride;
+
+				for (int x = 0; x < stride; x++) {
+					byte xVal = raw[srcRow + x];
+					byte a = x >= bpp ? recon[dstRow + x - bpp] : (byte)0;
+					byte b = y > 0 ? recon[prevRow + x] : (byte)0;
+					byte c = (x >= bpp && y > 0) ? recon[prevRow + x - bpp] : (byte)0;
+
+					recon[dstRow + x] = filter switch {
+						0 => xVal,
+						1 => (byte)(xVal + a),
+						2 => (byte)(xVal + b),
+						3 => (byte)(xVal + ((a + b) >> 1)),
+						4 => (byte)(xVal + PaethPredictor(a, b, c)),
+						_ => xVal
+					};
+				}
+			}
+
+			rgba = new byte[width * height * 4];
+			for (int y = 0; y < height; y++) {
+				int sRow = y * stride, dRow = y * width * 4;
+				for (int x = 0; x < width; x++) {
+					int s = sRow + x * bpp, d = dRow + x * 4;
+					if (colorType == 6) {
+						rgba[d] = recon[s]; rgba[d + 1] = recon[s + 1]; rgba[d + 2] = recon[s + 2]; rgba[d + 3] = recon[s + 3];
+					} else if (colorType == 2) {
+						rgba[d] = recon[s]; rgba[d + 1] = recon[s + 1]; rgba[d + 2] = recon[s + 2]; rgba[d + 3] = 255;
+					} else if (colorType == 4) {
+						rgba[d] = recon[s]; rgba[d + 1] = recon[s]; rgba[d + 2] = recon[s]; rgba[d + 3] = recon[s + 1];
+					} else {
+						rgba[d] = recon[s]; rgba[d + 1] = recon[s]; rgba[d + 2] = recon[s]; rgba[d + 3] = 255;
+					}
+				}
+			}
+			return true;
+		}
+
+		static int ReadBigEndianInt32(byte[] buf, int offset) =>
+			(buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
+
+		static byte PaethPredictor(byte a, byte b, byte c) {
+			int p = a + b - c;
+			int pa = Math.Abs(p - a), pb = Math.Abs(p - b), pc = Math.Abs(p - c);
+			if (pa <= pb && pa <= pc) return a;
+			return pb <= pc ? b : c;
+		}
+
+		// Composites Canvas pixels + anti-aliased 4x8 PNG font atlas (falls back to 3x7 bitmask if PNG absent)
+		internal static Rgb[] CompositeCanvasWithText(Canvas canvas, int scale, out int outW, out int outH) {
 			int w = canvas.Width, h = canvas.Height;
 			outW = w * scale;
 			outH = h * scale;
@@ -132,6 +306,7 @@ namespace ConsoleGraphicsEngine.Rendering {
 			}
 
 			if (scale >= 4) {
+				byte[]? atlas = EnsureFontAtlasLoaded();
 				int rows = canvas.Rows;
 				int boxW = scale, boxH = 2 * scale;
 				for (int r = 0; r < rows; r++) {
@@ -139,15 +314,38 @@ namespace ConsoleGraphicsEngine.Rendering {
 						char ch = canvas.TextChars[r * w + c];
 						if (ch == '\0' || ch == ' ') continue;
 						Rgb fg = canvas.TextColors[r * w + c];
-						uint glyphMask = GetMiniGlyph3x7(ch);
 						int boxX = c * scale, boxY = r * 2 * scale;
-						for (int gy = 0; gy < 7; gy++) {
-							for (int gx = 0; gx < 3; gx++) {
-								if (((glyphMask >> ((6 - gy) * 3 + (2 - gx))) & 1U) == 0) continue;
-								int px0 = boxX + (gx * boxW) / 4, px1 = boxX + ((gx + 1) * boxW) / 4;
-								int py0 = boxY + (gy * boxH) / 8, py1 = boxY + ((gy + 1) * boxH) / 8;
-								for (int y = py0; y < py1 && y < outH; y++) {
-									for (int x = px0; x < px1 && x < outW; x++) result[y * outW + x] = fg;
+
+						if (atlas != null && ch < 256) {
+							int glyphBase = ch * (FontGlyphWidth * FontGlyphHeight);
+							for (int gy = 0; gy < FontGlyphHeight; gy++) {
+								int py0 = boxY + (gy * boxH) / FontGlyphHeight;
+								int py1 = boxY + ((gy + 1) * boxH) / FontGlyphHeight;
+								int rowOff = glyphBase + gy * FontGlyphWidth;
+								for (int gx = 0; gx < FontGlyphWidth; gx++) {
+									byte opacity = atlas[rowOff + gx];
+									if (opacity == 0) continue;
+									int px0 = boxX + (gx * boxW) / FontGlyphWidth;
+									int px1 = boxX + ((gx + 1) * boxW) / FontGlyphWidth;
+									float t = opacity / 255f;
+									for (int y = py0; y < py1 && y < outH; y++) {
+										int yRow = y * outW;
+										for (int x = px0; x < px1 && x < outW; x++) {
+											result[yRow + x] = opacity == 255 ? fg : Rgb.Lerp(result[yRow + x], fg, t);
+										}
+									}
+								}
+							}
+						} else {
+							uint glyphMask = GetMiniGlyph3x7(ch);
+							for (int gy = 0; gy < 7; gy++) {
+								for (int gx = 0; gx < 3; gx++) {
+									if (((glyphMask >> ((6 - gy) * 3 + (2 - gx))) & 1U) == 0) continue;
+									int px0 = boxX + (gx * boxW) / 4, px1 = boxX + ((gx + 1) * boxW) / 4;
+									int py0 = boxY + (gy * boxH) / 8, py1 = boxY + ((gy + 1) * boxH) / 8;
+									for (int y = py0; y < py1 && y < outH; y++) {
+										for (int x = px0; x < px1 && x < outW; x++) result[y * outW + x] = fg;
+									}
 								}
 							}
 						}
@@ -232,40 +430,20 @@ namespace ConsoleGraphicsEngine.Rendering {
 			}
 
 			var indices = new byte[Width * Height];
-			for (int py = 0; py < canvas.Height; py++) {
-				for (int px = 0; px < canvas.Width; px++) {
-					Rgb c = canvas.Pixels[py * canvas.Width + px];
-					byte idx = QuantizeRgb332(c);
-					for (int sy = 0; sy < PixelScale; sy++) {
-						int dstRow = (py * PixelScale + sy) * Width + px * PixelScale;
-						for (int sx = 0; sx < PixelScale; sx++) indices[dstRow + sx] = idx;
-					}
-				}
-			}
-
-			int rows = canvas.Rows;
 			if (PixelScale >= 4) {
-				int boxW = PixelScale, boxH = 2 * PixelScale;
-				for (int r = 0; r < rows; r++) {
-					for (int c = 0; c < canvas.Width; c++) {
-						char ch = canvas.TextChars[r * canvas.Width + c];
-						if (ch == '\0' || ch == ' ') continue;
-						byte fgIdx = QuantizeRgb332(canvas.TextColors[r * canvas.Width + c]);
-						uint glyphMask = FrameExporter.GetMiniGlyph3x7(ch);
-						int boxX = c * PixelScale, boxY = r * 2 * PixelScale;
-						for (int gy = 0; gy < 7; gy++) {
-							for (int gx = 0; gx < 3; gx++) {
-								if (((glyphMask >> ((6 - gy) * 3 + (2 - gx))) & 1U) == 0) continue;
-								int px0 = boxX + (gx * boxW) / 4, px1 = boxX + ((gx + 1) * boxW) / 4;
-								int py0 = boxY + (gy * boxH) / 8, py1 = boxY + ((gy + 1) * boxH) / 8;
-								for (int y = py0; y < py1 && y < Height; y++) {
-									for (int x = px0; x < px1 && x < Width; x++) indices[y * Width + x] = fgIdx;
-								}
-							}
+				Rgb[] composited = FrameExporter.CompositeCanvasWithText(canvas, PixelScale, out _, out _);
+				for (int i = 0; i < indices.Length; i++) indices[i] = QuantizeRgb332(composited[i]);
+			} else {
+				for (int py = 0; py < canvas.Height; py++) {
+					for (int px = 0; px < canvas.Width; px++) {
+						byte idx = QuantizeRgb332(canvas.Pixels[py * canvas.Width + px]);
+						for (int sy = 0; sy < PixelScale; sy++) {
+							int dstRow = (py * PixelScale + sy) * Width + px * PixelScale;
+							for (int sx = 0; sx < PixelScale; sx++) indices[dstRow + sx] = idx;
 						}
 					}
 				}
-			} else {
+				int rows = canvas.Rows;
 				for (int r = 0; r < rows; r++) {
 					for (int c = 0; c < canvas.Width; c++) {
 						if (canvas.TextChars[r * canvas.Width + c] == '\0') continue;
